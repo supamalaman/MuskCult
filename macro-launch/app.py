@@ -27,6 +27,9 @@ HOST = "127.0.0.1"
 PORT = 8765
 MUSKCULT_PORT = 5173
 MUSKCULT_URL = f"http://{HOST}:{MUSKCULT_PORT}/"
+# Distinctive title from this repo's index.html. A bare HTTP 200 on the
+# dev port is not enough: another app may already be listening there.
+MUSKCULT_MARKER = "MuskCult — Music Video Maker"
 MUSKCULT_LOG = ROOT / "muskcult-dev.log"
 MUSKCULT_START_ATTEMPTS = 50
 MUSKCULT_START_DELAY = 0.2
@@ -49,12 +52,30 @@ def load_tools() -> list[dict]:
     return data
 
 
-def muskcult_up() -> bool:
+def classify_port() -> str:
+    """What is listening on the MuskCult port: 'muskcult', 'other', or 'down'."""
     try:
         with urllib.request.urlopen(MUSKCULT_URL, timeout=1.2) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return "down"
+            body = resp.read(16384)
     except Exception:
-        return False
+        return "down"
+    text = body.decode("utf-8", errors="replace")
+    if MUSKCULT_MARKER in text:
+        return "muskcult"
+    return "other"
+
+
+def muskcult_up() -> bool:
+    return classify_port() == "muskcult"
+
+
+def _port_conflict() -> RuntimeError:
+    return RuntimeError(
+        f"Port {MUSKCULT_PORT} is in use by another application, not MuskCult. "
+        "Stop that server before launching MuskCult."
+    )
 
 
 def _log_tail(path: Path, limit: int = 800) -> str:
@@ -69,8 +90,11 @@ def _log_tail(path: Path, limit: int = 800) -> str:
 
 
 def ensure_muskcult() -> str:
-    if muskcult_up():
+    state = classify_port()
+    if state == "muskcult":
         return MUSKCULT_URL
+    if state == "other":
+        raise _port_conflict()
 
     npm = shutil.which("npm")
     if not npm:
@@ -92,8 +116,11 @@ def ensure_muskcult() -> str:
     log_file.close()
 
     for _ in range(MUSKCULT_START_ATTEMPTS):
-        if muskcult_up():
+        state = classify_port()
+        if state == "muskcult":
             return MUSKCULT_URL
+        if state == "other":
+            raise _port_conflict()
         code = proc.poll()
         if code is not None:
             detail = _log_tail(MUSKCULT_LOG)
@@ -319,19 +346,33 @@ INDEX_HTML = """<!doctype html>
         button.textContent = 'Launch';
         button.dataset.id = String(tool.id || '');
         button.addEventListener('click', async () => {
+          // Open during the click, before any await, so popup blockers still allow it.
+          const tab = window.open('about:blank', '_blank');
           button.disabled = true;
           statusEl.textContent = 'Starting ' + (tool.name || tool.id || 'tool') + '…';
           try {
             const launch = await fetch('/api/launch/' + encodeURIComponent(tool.id), { method: 'POST' });
             const data = await launch.json();
             if (!launch.ok) throw new Error(data.error || 'Launch failed');
-            statusEl.textContent = data.opened && data.opened.startsWith('http')
-              ? 'Opened ' + data.opened
-              : 'Launched.';
             if (data.opened && data.opened.startsWith('http')) {
-              window.open(data.opened, '_blank');
+              if (tab) {
+                tab.location.href = data.opened;
+                statusEl.textContent = 'Opened ' + data.opened;
+              } else {
+                statusEl.replaceChildren();
+                const link = document.createElement('a');
+                link.href = data.opened;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = 'Open ' + data.opened;
+                statusEl.append('Popup blocked. ', link);
+              }
+            } else {
+              if (tab) tab.close();
+              statusEl.textContent = 'Launched.';
             }
           } catch (err) {
+            if (tab) tab.close();
             statusEl.textContent = err.message || String(err);
           } finally {
             button.disabled = false;

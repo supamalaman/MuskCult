@@ -223,7 +223,7 @@ class MuskCultStartTests(unittest.TestCase):
         self._tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmpdir.name)
         self._orig = {
-            "up": app.muskcult_up,
+            "classify": app.classify_port,
             "which": app.shutil.which,
             "popen": app.subprocess.Popen,
             "sleep": app.time.sleep,
@@ -234,10 +234,11 @@ class MuskCultStartTests(unittest.TestCase):
         app.MUSKCULT_START_ATTEMPTS = 5
         app.time.sleep = lambda *_a, **_k: None
         app.shutil.which = lambda _name: "/usr/bin/npm"
+        app.classify_port = lambda: "down"
         self.popen_kwargs: dict = {}
 
     def tearDown(self) -> None:
-        app.muskcult_up = self._orig["up"]
+        app.classify_port = self._orig["classify"]
         app.shutil.which = self._orig["which"]
         app.subprocess.Popen = self._orig["popen"]
         app.time.sleep = self._orig["sleep"]
@@ -246,7 +247,7 @@ class MuskCultStartTests(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_exited_dev_server_is_an_error_with_its_output(self) -> None:
-        app.muskcult_up = lambda: False
+        app.classify_port = lambda: "down"
 
         def fake_popen(_args, **kwargs):
             self.popen_kwargs = kwargs
@@ -271,7 +272,7 @@ class MuskCultStartTests(unittest.TestCase):
         self.assertNotEqual(self.popen_kwargs.get("stderr"), subprocess.DEVNULL)
 
     def test_dev_server_that_never_listens_is_an_error(self) -> None:
-        app.muskcult_up = lambda: False
+        app.classify_port = lambda: "down"
 
         def fake_popen(_args, **kwargs):
             out = kwargs.get("stdout")
@@ -292,13 +293,10 @@ class MuskCultStartTests(unittest.TestCase):
         self.assertIn("5173", str(raised.exception))
 
     def test_ready_dev_server_returns_its_url(self) -> None:
-        state = {"up": False}
-
-        def up() -> bool:
-            return state["up"]
+        state = {"kind": "down"}
 
         def fake_popen(_args, **kwargs):
-            state["up"] = True
+            state["kind"] = "muskcult"
 
             class Proc:
                 returncode = None
@@ -308,9 +306,64 @@ class MuskCultStartTests(unittest.TestCase):
 
             return Proc()
 
-        app.muskcult_up = up
+        app.classify_port = lambda: state["kind"]
         app.subprocess.Popen = fake_popen
         self.assertEqual(app.ensure_muskcult(), app.MUSKCULT_URL)
+
+    def test_another_server_on_the_port_is_not_reused(self) -> None:
+        app.classify_port = lambda: "other"
+
+        def fake_popen(*_args, **_kwargs):
+            raise AssertionError("dev server should not start when the port is taken")
+
+        app.subprocess.Popen = fake_popen
+        with self.assertRaises(RuntimeError) as raised:
+            app.ensure_muskcult()
+        message = str(raised.exception)
+        self.assertIn(str(app.MUSKCULT_PORT), message)
+        self.assertIn("another", message.lower())
+
+
+class PortProbeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig = app.urllib.request.urlopen
+
+    def tearDown(self) -> None:
+        app.urllib.request.urlopen = self._orig
+
+    def _respond(self, status: int, body: bytes):
+        class Resp:
+            def __init__(self) -> None:
+                self.status = status
+
+            def read(self, _limit: int = -1) -> bytes:
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args) -> bool:
+                return False
+
+        app.urllib.request.urlopen = lambda *_a, **_k: Resp()
+
+    def test_muskcult_title_counts_as_this_app(self) -> None:
+        self._respond(200, b"<title>MuskCult \xe2\x80\x94 Music Video Maker</title>")
+        self.assertEqual(app.classify_port(), "muskcult")
+        self.assertTrue(app.muskcult_up())
+
+    def test_unrelated_http_200_is_another_app(self) -> None:
+        self._respond(200, b"<title>Some Other Dev Server</title>")
+        self.assertEqual(app.classify_port(), "other")
+        self.assertFalse(app.muskcult_up())
+
+    def test_connection_failure_is_down(self) -> None:
+        def boom(*_args, **_kwargs):
+            raise OSError("connection refused")
+
+        app.urllib.request.urlopen = boom
+        self.assertEqual(app.classify_port(), "down")
+        self.assertFalse(app.muskcult_up())
 
 
 class HubPageTests(unittest.TestCase):
@@ -320,6 +373,13 @@ class HubPageTests(unittest.TestCase):
         self.assertNotIn("${t.blurb", html)
         self.assertNotIn("${t.id}", html)
         self.assertIn("textContent", html)
+
+    def test_tool_tab_is_reserved_before_the_launch_request(self) -> None:
+        script = app.INDEX_HTML.split("<script>", 1)[1]
+        handler = script.split("addEventListener('click'", 1)[1].split("finally", 1)[0]
+        self.assertLess(handler.find("window.open"), handler.find("await fetch"))
+        self.assertIn("about:blank", handler)
+        self.assertIn("createElement('a')", handler)
 
     def test_browser_open_can_be_suppressed(self) -> None:
         opened: list[str] = []
