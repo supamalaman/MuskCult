@@ -8,11 +8,21 @@ LOG_DIR="${HOME}/Library/Logs/MacroLaunch"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/macro-launch.log"
 
+# Keep internal spaces. Drop only the trailing CR/LF echo writes.
+read_saved_path() {
+  local file=$1
+  local pointed=""
+  [[ -f "$file" ]] || return 1
+  IFS= read -r pointed <"$file" || true
+  pointed=${pointed%$'\r'}
+  printf '%s\n' "$pointed"
+}
+
 find_muskcult() {
   # Pointer written by install-macro-app.sh
   if [[ -f "$RESOURCES/muskcult-home.txt" ]]; then
     local pointed
-    pointed="$(tr -d '[:space:]' <"$RESOURCES/muskcult-home.txt")"
+    pointed="$(read_saved_path "$RESOURCES/muskcult-home.txt")" || true
     if [[ -f "$pointed/macro-launch/app.py" ]]; then
       echo "$pointed"
       return 0
@@ -86,8 +96,15 @@ import json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 path.parent.mkdir(parents=True, exist_ok=True)
-tools = json.loads(path.read_text()) if path.exists() else []
-if not any(t.get("id") == "muskcult" for t in tools):
+try:
+    tools = json.loads(path.read_text()) if path.exists() else []
+except json.JSONDecodeError as exc:
+    print(f"tools.json is not valid JSON ({exc}); Macro Launch will report it.", file=sys.stderr)
+    raise SystemExit(0)
+if not isinstance(tools, list):
+    print("tools.json must be a JSON array; Macro Launch will report it.", file=sys.stderr)
+    raise SystemExit(0)
+if not any(isinstance(t, dict) and t.get("id") == "muskcult" for t in tools):
     tools.insert(0, {
         "id": "muskcult",
         "name": "MuskCult",
@@ -107,7 +124,8 @@ PY
     echo "Macro Launch already running"
   else
     echo "Starting Macro Launch…"
-    nohup python3 "$ROOT/macro-launch/app.py" >>"$LOG" 2>&1 &
+    # This script opens the hub once. Don't let app.py open a second tab.
+    MACRO_LAUNCH_NO_BROWSER=1 nohup python3 "$ROOT/macro-launch/app.py" >>"$LOG" 2>&1 &
     for _ in $(seq 1 40); do
       if curl -sf -o /dev/null "http://127.0.0.1:8765/api/health"; then
         break

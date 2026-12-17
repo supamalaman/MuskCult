@@ -24,8 +24,6 @@
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © MuskCult</string>
 </dict>

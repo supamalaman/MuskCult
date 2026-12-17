@@ -18,7 +18,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
@@ -27,12 +27,26 @@ HOST = "127.0.0.1"
 PORT = 8765
 MUSKCULT_PORT = 5173
 MUSKCULT_URL = f"http://{HOST}:{MUSKCULT_PORT}/"
+MUSKCULT_LOG = ROOT / "muskcult-dev.log"
+MUSKCULT_START_ATTEMPTS = 50
+MUSKCULT_START_DELAY = 0.2
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class ToolsConfigError(RuntimeError):
+    """tools.json is unreadable or not the expected shape."""
 
 
 def load_tools() -> list[dict]:
-    if CONFIG_PATH.exists():
-        return json.loads(CONFIG_PATH.read_text())
-    return []
+    if not CONFIG_PATH.exists():
+        return []
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+    except json.JSONDecodeError as exc:
+        raise ToolsConfigError(f"tools.json is not valid JSON: {exc}") from exc
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ToolsConfigError("tools.json must be a JSON array of objects")
+    return data
 
 
 def muskcult_up() -> bool:
@@ -43,6 +57,17 @@ def muskcult_up() -> bool:
         return False
 
 
+def _log_tail(path: Path, limit: int = 800) -> str:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return ""
+    text = text.strip()
+    if len(text) > limit:
+        text = text[-limit:]
+    return text
+
+
 def ensure_muskcult() -> str:
     if muskcult_up():
         return MUSKCULT_URL
@@ -51,26 +76,48 @@ def ensure_muskcult() -> str:
     if not npm:
         raise RuntimeError("npm not found — install Node.js to run MuskCult")
 
-    subprocess.Popen(
-        [npm, "run", "dev", "--", "--host", HOST, "--port", str(MUSKCULT_PORT)],
-        cwd=str(REPO),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    MUSKCULT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    log_file = open(MUSKCULT_LOG, "ab", buffering=0)
+    try:
+        proc = subprocess.Popen(
+            [npm, "run", "dev", "--", "--host", HOST, "--port", str(MUSKCULT_PORT)],
+            cwd=str(REPO),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception:
+        log_file.close()
+        raise
+    log_file.close()
 
-    for _ in range(50):
-        time.sleep(0.2)
+    for _ in range(MUSKCULT_START_ATTEMPTS):
         if muskcult_up():
-            break
-    return MUSKCULT_URL
+            return MUSKCULT_URL
+        code = proc.poll()
+        if code is not None:
+            detail = _log_tail(MUSKCULT_LOG)
+            message = (
+                f"MuskCult dev server exited with status {code} "
+                f"before {MUSKCULT_URL} was ready"
+            )
+            if detail:
+                message = f"{message}: {detail}"
+            raise RuntimeError(message)
+        time.sleep(MUSKCULT_START_DELAY)
+
+    detail = _log_tail(MUSKCULT_LOG)
+    message = f"MuskCult did not start at {MUSKCULT_URL}"
+    if detail:
+        message = f"{message}: {detail}"
+    raise RuntimeError(message)
 
 
 def launch_tool(tool_id: str) -> dict:
     tools = {t.get("id"): t for t in load_tools()}
     tool = tools.get(tool_id)
     if not tool:
-        raise KeyError(f"Unknown tool: {tool_id}")
+        raise RuntimeError(f"Unknown tool: {tool_id}")
 
     kind = tool.get("kind", "url")
 
@@ -89,15 +136,95 @@ def launch_tool(tool_id: str) -> dict:
             if not cwd_path.exists():
                 raise FileNotFoundError(f"Tool path not found: {cwd_path}")
             cwd = str(cwd_path)
-        subprocess.Popen(
-            target if isinstance(target, list) else target,
-            cwd=cwd,
-            shell=isinstance(target, str),
-            start_new_session=True,
-        )
+        _spawn_command(target, cwd)
         return {"ok": True, "opened": "command"}
 
     raise RuntimeError(f"Unsupported kind: {kind}")
+
+
+def _spawn_command(target: object, cwd: str | None) -> None:
+    """Run a tool command. A list is argv and is never passed through a shell."""
+    if isinstance(target, list):
+        if not target or not all(isinstance(part, str) and part != "" for part in target):
+            raise RuntimeError("command target list must be non-empty strings")
+        subprocess.Popen(list(target), cwd=cwd, shell=False, start_new_session=True)
+        return
+    if isinstance(target, str):
+        if not target.strip():
+            raise RuntimeError("command target is empty")
+        subprocess.Popen(target, cwd=cwd, shell=True, start_new_session=True)
+        return
+    raise RuntimeError("command target must be a string or a list of strings")
+
+
+def _split_host(value: str) -> tuple[str, int | None] | None:
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return None
+        host = value[1:end].lower()
+        rest = value[end + 1 :]
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None
+        try:
+            return host, int(rest[1:])
+        except ValueError:
+            return None
+    if value.count(":") > 1:
+        return None
+    host, sep, port_text = value.partition(":")
+    if not sep:
+        return host.lower(), None
+    try:
+        return host.lower(), int(port_text)
+    except ValueError:
+        return None
+
+
+def launch_request_allowed(headers, *, port: int) -> bool:
+    """POST /api/launch is only for this hub, opened on loopback.
+
+    A page on another origin can otherwise ask the browser to POST here,
+    and the command would run on the machine. Browsers send Origin on
+    those requests; non-browser clients on the machine typically do not.
+    """
+    host_header = headers.get("Host")
+    if not host_header:
+        return False
+    parsed_host = _split_host(host_header)
+    if parsed_host is None:
+        return False
+    host, host_port = parsed_host
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    if host_port is not None and host_port != port:
+        return False
+
+    origin = headers.get("Origin")
+    if origin is None:
+        site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+        return site in {"", "none", "same-origin"}
+
+    origin_parts = urlparse(origin)
+    if origin_parts.scheme != "http":
+        return False
+    origin_host = (origin_parts.hostname or "").lower()
+    if origin_host not in _LOOPBACK_HOSTS:
+        return False
+    origin_port = origin_parts.port if origin_parts.port is not None else 80
+    return origin_port == port
+
+
+def maybe_open_browser(url: str) -> None:
+    """Open the hub unless the caller (Macro.app) is opening it itself."""
+    if os.environ.get("MACRO_LAUNCH_NO_BROWSER") == "1":
+        return
+    webbrowser.open(url)
 
 
 INDEX_HTML = """<!doctype html>
@@ -173,29 +300,33 @@ INDEX_HTML = """<!doctype html>
       const res = await fetch('/api/tools');
       const tools = await res.json();
       const root = document.getElementById('tools');
-      root.innerHTML = '';
-      for (const t of tools) {
+      root.replaceChildren();
+      if (!res.ok) {
+        statusEl.textContent = (tools && tools.error) || 'Could not load tools.';
+        return;
+      }
+      for (const tool of tools) {
         const card = document.createElement('article');
         card.className = 'card';
-        card.innerHTML = `
-          <div>
-            <h2>${t.name}</h2>
-            <p>${t.blurb || ''}</p>
-          </div>
-          <button type="button" data-id="${t.id}">Launch</button>
-        `;
-        root.appendChild(card);
-      }
-      root.querySelectorAll('button').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          btn.disabled = true;
-          statusEl.textContent = `Starting ${btn.dataset.id}…`;
+        const copy = document.createElement('div');
+        const title = document.createElement('h2');
+        title.textContent = tool.name || '';
+        const blurb = document.createElement('p');
+        blurb.textContent = tool.blurb || '';
+        copy.append(title, blurb);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Launch';
+        button.dataset.id = String(tool.id || '');
+        button.addEventListener('click', async () => {
+          button.disabled = true;
+          statusEl.textContent = 'Starting ' + (tool.name || tool.id || 'tool') + '…';
           try {
-            const res = await fetch('/api/launch/' + btn.dataset.id, { method: 'POST' });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Launch failed');
+            const launch = await fetch('/api/launch/' + encodeURIComponent(tool.id), { method: 'POST' });
+            const data = await launch.json();
+            if (!launch.ok) throw new Error(data.error || 'Launch failed');
             statusEl.textContent = data.opened && data.opened.startsWith('http')
-              ? `Opened ${data.opened}`
+              ? 'Opened ' + data.opened
               : 'Launched.';
             if (data.opened && data.opened.startsWith('http')) {
               window.open(data.opened, '_blank');
@@ -203,10 +334,12 @@ INDEX_HTML = """<!doctype html>
           } catch (err) {
             statusEl.textContent = err.message || String(err);
           } finally {
-            btn.disabled = false;
+            button.disabled = false;
           }
         });
-      });
+        card.append(copy, button);
+        root.appendChild(card);
+      }
     }
     load();
   </script>
@@ -241,7 +374,10 @@ class Handler(BaseHTTPRequestHandler):
             self._html(200, INDEX_HTML)
             return
         if path == "/api/tools":
-            self._json(200, load_tools())
+            try:
+                self._json(200, load_tools())
+            except ToolsConfigError as exc:
+                self._json(500, {"error": str(exc)})
             return
         if path == "/api/health":
             self._json(200, {"ok": True, "muskcult": muskcult_up()})
@@ -251,7 +387,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path.startswith("/api/launch/"):
-            tool_id = path.rsplit("/", 1)[-1]
+            port = int(self.server.server_address[1])
+            if not launch_request_allowed(self.headers, port=port):
+                self._json(403, {"error": "launch is only allowed from this hub on localhost"})
+                return
+            tool_id = unquote(path.rsplit("/", 1)[-1])
             try:
                 result = launch_tool(tool_id)
                 self._json(200, result)
@@ -269,7 +409,7 @@ def main() -> None:
 
     def _open() -> None:
         time.sleep(0.4)
-        webbrowser.open(url)
+        maybe_open_browser(url)
 
     threading.Thread(target=_open, daemon=True).start()
     try:
